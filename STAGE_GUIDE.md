@@ -107,6 +107,7 @@ les shaders avancés).
 
 ```python
 from rsb.export.blender_headless import write_blender_script
+
 write_blender_script("outputs/chablais-2026-ss5-9-evionnaz-vernayaz")
 # → outputs/.../blender_import.py  (blender --background --python blender_import.py)
 ```

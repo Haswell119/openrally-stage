@@ -16,8 +16,13 @@ jobs:
         with:
           python-version: "3.11"
 
+      # `uv pip install --system` est refusé sur le Python géré par uv
+      # (« externally managed ») : on installe dans un venv, mis dans le PATH.
       - name: Install project (dev)
-        run: uv pip install --system -e ".[dev]"
+        run: |
+          uv venv
+          uv pip install -e ".[dev]"
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
       - name: Ruff lint
         run: ruff check .
