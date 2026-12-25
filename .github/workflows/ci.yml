@@ -17,10 +17,10 @@ jobs:
           python-version: "3.11"
 
       # `uv pip install --system` est refusé sur le Python géré par uv
-      # (« externally managed ») : on installe dans un venv, mis dans le PATH.
+      # (« externally managed ») : on installe dans le venv que setup-uv a créé
+      # (VIRTUAL_ENV=.venv), mis dans le PATH pour les étapes suivantes.
       - name: Install project (dev)
         run: |
-          uv venv
           uv pip install -e ".[dev]"
           echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
 
