@@ -125,9 +125,9 @@ def test_write_ac_folder_structure(tmp_path: object) -> None:
     assert (root / "README_IMPORT.txt").exists()
     assert (root / "data" / "surfaces.ini").exists()
     assert (root / "data" / "map.ini").exists()
-    assert (root / "data" / "ai").is_dir()
+    assert (root / "ai").is_dir()  # AC lit <piste>/ai/fast_lane.ai, pas data/ai
     assert (root / "ui" / "ui_track.json").exists()
-    assert "SCALE_FACTOR" in proj and proj["SCALE_FACTOR"] > 0
+    assert "SCALE_FACTOR" in proj and proj["SCALE_FACTOR"] >= 1.0  # mètres par pixel
 
 
 def test_normales_orientees_vers_le_haut() -> None:
@@ -191,3 +191,95 @@ def test_fbx_ascii_accolades_equilibrees_hors_commentaires() -> None:
         depth += code.count("{") - code.count("}")
         assert depth >= 0, "accolade fermante avant ouvrante"
     assert depth == 0, "accolades déséquilibrées (commentaire ';' avale une '}')"
+
+
+def test_surfaces_ini_complet() -> None:
+    # même jeu de clés que les pistes d'origine, et une surface par type de route.
+    from rsb.export.ac_track import surfaces_ini
+
+    ini = surfaces_ini()
+    blocks = [b for b in ini.split("[SURFACE_") if "KEY=" in b]
+    keys = [b.split("KEY=")[1].splitlines()[0] for b in blocks]
+    assert keys == ["ROAD", "GRASS", "KERB", "GRAVEL", "SNOW", "SAND"]
+    required = (
+        "FRICTION",
+        "DAMPING",
+        "WAV",
+        "WAV_PITCH",
+        "FF_EFFECT",
+        "DIRT_ADDITIVE",
+        "BLACK_FLAG_TIME",
+        "IS_VALID_TRACK",
+        "SIN_HEIGHT",
+        "SIN_LENGTH",
+        "IS_PITLANE",
+        "VIBRATION_GAIN",
+        "VIBRATION_LENGTH",
+    )
+    for block in blocks:
+        for key in required:
+            assert f"\n{key}=" in block
+    assert "asphalt.wav" not in ini  # ce son n'existe pas dans le jeu
+
+
+def test_minimap_metres_par_pixel() -> None:
+    # convention AC : pixel = (coord + OFFSET) / SCALE_FACTOR, SCALE_FACTOR en m/px.
+    from rsb.export.ac_track import map_ini, map_pixels, map_projection, road_centerline
+
+    cl = _straight_east()
+    dem = DEMRaster.from_plane(origin=(1990.0, 1130.0), res=1.0, shape=(80, 120))
+    cl.z = dem.sample(cl.xy)
+    track = build_ac_track(cl, dem, "demo", default_width=6.0)
+    proj = map_projection(track, max_size=60, margin=5)  # petite image → échelle > 1 m/px
+    assert proj["SCALE_FACTOR"] > 1.0
+    pix = map_pixels(proj, road_centerline(track))
+    assert pix[:, 0].min() >= proj["MARGIN"] - 1e-6
+    assert pix[:, 0].max() <= proj["WIDTH"] - proj["MARGIN"] + 1.0
+    assert pix[:, 1].min() >= proj["MARGIN"] - 1e-6
+    assert pix[:, 1].max() <= proj["HEIGHT"] - proj["MARGIN"] + 1.0
+    ini = map_ini(proj)
+    assert "MARGIN=5" in ini and "MAX_SIZE=60" in ini
+
+
+def test_lignes_en_retrait_des_extremites() -> None:
+    # la voiture a de la route derrière elle au départ et de quoi freiner à l'arrivée.
+    from rsb.export.ac_track import FINISH_INSET_M, START_INSET_M, gate_stations
+
+    xy = np.column_stack([np.linspace(2000.0, 2400.0, 201), np.full(201, 1100.0)])
+    dist = np.linspace(0.0, 400.0, 201)
+    cl = Centerline(crs="EPSG:2056", xy=xy, distance_m=dist, heading_rad=np.zeros(201))
+    i_spawn, i_start, i_finish = gate_stations(cl)
+    assert 0 < i_spawn < i_start < i_finish < len(cl) - 1
+    assert abs(dist[i_start] - START_INSET_M) <= 2.0
+    assert abs((dist[-1] - dist[i_finish]) - FINISH_INSET_M) <= 2.0
+    dem = DEMRaster.from_plane(origin=(1990.0, 1150.0), res=1.0, shape=(100, 420))
+    cl.z = dem.sample(cl.xy)
+    track = build_ac_track(cl, dem, "demo", default_width=6.0)
+    names = {o.name for o in track.objects}
+    assert {"AC_START_0", "AC_PIT_0", "AC_HOTLAP_START_0"} <= names
+    spawn = next(o for o in track.objects if o.name == "AC_START_0")
+    gate = next(o for o in track.objects if o.name == "AC_AB_START_L")
+    assert spawn.pos[0] < gate.pos[0]  # le spawn est avant la ligne de départ
+
+
+def test_route_decoupee_par_surface() -> None:
+    # terre au milieu : 1ROAD + 1GRAVEL, sans trou, et l'axe reste dans l'ordre.
+    from rsb.config import SurfaceKind
+    from rsb.export.ac_track import build_roads, road_centerline
+
+    cl = _straight_east()
+    n = len(cl)
+    cl.surface = [SurfaceKind.TARMAC] * n
+    for i in range(n // 3, 2 * n // 3):
+        cl.surface[i] = SurfaceKind.GRAVEL
+    road_z = np.zeros(n)
+    meshes = build_roads(cl, road_z, np.full(n, 3.0))
+    assert [m.name for m in meshes] == ["1ROAD", "1GRAVEL"]
+    total_faces = sum(len(m.faces) for m in meshes)
+    assert total_faces == 2 * (n - 1)  # autant de triangles qu'un ruban d'un seul tenant
+    dem = DEMRaster.from_plane(origin=(1990.0, 1130.0), res=1.0, shape=(80, 120))
+    cl.z = dem.sample(cl.xy)
+    track = build_ac_track(cl, dem, "demo", default_width=6.0)
+    assert {"1ROAD", "1GRAVEL"} <= {m.name for m in track.meshes}
+    axis = road_centerline(track)
+    assert np.all(np.diff(axis[:, 0]) >= -1e-9)  # d'ouest en est, sans retour en arrière

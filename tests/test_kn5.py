@@ -28,7 +28,11 @@ def _arc_track(n: int = 80, radius: float = 25.0) -> object:
     cl.width_m = np.full(n, 6.0)
     terrain = dem_corridor_mesh(dem, cl.xy, corridor_m=30.0)
     return build_ac_track(
-        cl, dem, "arc", default_width=6.0, terrain=NamedMesh("1GRASS", terrain.vertices, terrain.faces)
+        cl,
+        dem,
+        "arc",
+        default_width=6.0,
+        terrain=NamedMesh("1GRASS", terrain.vertices, terrain.faces),
     )
 
 
@@ -103,7 +107,7 @@ def test_kn5_spawn_oriente_selon_la_route() -> None:
 
 def test_kn5_decoupe_limite_uint16() -> None:
     # un mesh de > 65535 sommets (après expansion ×3) est découpé en plusieurs
-    # nœuds de même nom, chacun sous la limite d'index uint16.
+    # nœuds aux noms uniques (1GRASS_00, 1GRASS_01…), chacun sous la limite uint16.
     from rsb.export.ac_track import AcTrack
 
     n = 30000  # 30000 triangles → 90000 sommets > 65535
@@ -112,8 +116,24 @@ def test_kn5_decoupe_limite_uint16() -> None:
     big = NamedMesh("1GRASS", verts, faces)
     track = AcTrack(name="big", origin=(0.0, 0.0, 0.0), meshes=[big], objects=[])
     parsed = read_kn5(write_kn5(track))
-    grass_nodes = [x for x in parsed["nodes"] if x["name"] == "1GRASS"]
+    grass_nodes = [x for x in parsed["nodes"] if x["name"].startswith("1GRASS")]
     assert len(grass_nodes) >= 2
+    names = [x["name"] for x in grass_nodes]
+    assert names == [f"1GRASS_{k:02d}" for k in range(len(names))]  # uniques, préfixe intact
     for node in grass_nodes:
         assert len(node["vertices"]) <= 65535
     assert sum(len(x["indices"]) // 3 for x in grass_nodes) == n
+
+
+def test_kn5_triangles_degeneres_ecartes() -> None:
+    # un triangle d'aire nulle n'a pas de normale : il ne doit pas être écrit.
+    from rsb.export.ac_track import AcTrack
+
+    verts = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]])
+    faces = np.array([[0, 1, 2], [0, 1, 3]])  # le second est aligné : aire nulle
+    track = AcTrack(name="deg", origin=(0.0, 0.0, 0.0), meshes=[NamedMesh("1ROAD", verts, faces)])
+    parsed = read_kn5(write_kn5(track))
+    road = next(x for x in parsed["nodes"] if x["name"] == "1ROAD")
+    assert len(road["indices"]) // 3 == 1
+    normals = road["vertices"][:, 3:6]
+    assert np.allclose(np.linalg.norm(normals, axis=1), 1.0, atol=1e-5)

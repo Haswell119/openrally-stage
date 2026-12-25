@@ -50,21 +50,22 @@ compilé**, prêt à copier dans `content/tracks/` :
 
 ```
 outputs/<rallye>/<ss>/ac/<track_id>/
-├── <track_id>.kn5     modèle 3D COMPILÉ — 1ROAD (route) + 1KERB (bordures) +
+├── <track_id>.kn5     modèle 3D COMPILÉ — 1ROAD (goudron) / 1GRAVEL (terre) + 1KERB (bordures) +
 │                      1WALL (barrières d'après le MNT) + 1GRASS (terrain) +
 │                      matériaux (ksPerPixel, textures unies) + objets AC
-│                      (AC_START_0, AC_PIT_0, AC_AB_START/FINISH_L/R, AC_TIME_0_L/R).
+│                      (AC_START_0, AC_PIT_0, AC_HOTLAP_START_0, AC_AB_START/FINISH_L/R, AC_TIME_0_L/R).
 ├── <track_id>.fbx     même géométrie (pour retoucher les shaders dans ksEditor)
 ├── track.obj          même géométrie (secours / 3DSimED)
 ├── models.ini         référence le <track_id>.kn5
 ├── data/
-│   ├── surfaces.ini   ROAD / GRASS / KERB
-│   ├── map.ini + map.png   minimap
-│   └── ai/            fast_lane.ai (à générer en jeu, §5)
+│   ├── surfaces.ini   ROAD / GRASS / KERB / GRAVEL / SNOW / SAND
+│   └── map.ini        échelle de la minimap (mètres par pixel)
+├── map.png            minimap (à la racine, comme les pistes d'origine)
+├── ai/                fast_lane.ai (à générer en jeu, §5)
 └── ui/
     ├── ui_track.json  nom, longueur, tags
     ├── preview.png    355×200
-    └── outline.png    355×200
+    └── outline.png    365×192
 ```
 
 **Flux direct (rien à installer) :**

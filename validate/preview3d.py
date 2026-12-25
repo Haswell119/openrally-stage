@@ -440,60 +440,83 @@ def _fit_limits(
 
 
 def render_ac_images(track: AcTrack, track_dir: str | Path, proj: dict[str, float]) -> None:
-    """Rend les images AC : ui/preview.png (355×200), ui/outline.png (355×200,
-    transparent), data/map.png (minimap selon ``proj``)."""
-    d = Path(track_dir)
-    road = next((m for m in track.meshes if m.name == "1ROAD"), track.meshes[0])
-    v = road.vertices
-    n = len(v) // 2
-    # coords top-down AC : x = E, y = -N
-    ex, ny = v[:, 0], -v[:, 1]
-    poly_x = np.concatenate([ex[:n], ex[n:][::-1]])
-    poly_y = np.concatenate([ny[:n], ny[n:][::-1]])
+    """Rend les images AC : ui/preview.png (355×200), ui/outline.png (365×192,
+    transparent) et map.png à la racine de la piste (minimap selon ``proj``).
 
-    # --- ui/preview.png (355×200) : carte colorée ---
+    Le tracé est dessiné **au trait** le long de l'axe de la route, **nord en
+    haut**. (Remplir le ruban comme un polygone donnait un trait de moins d'un
+    pixel sur une spéciale de plusieurs km, et une tache dès que la route était
+    découpée par surface.)
+    """
+    from rsb.export.ac_track import ROAD_MESH_NAMES, map_pixels, road_centerline
+
+    d = Path(track_dir)
+    axis = road_centerline(track)
+    ex, ny = axis[:, 0], axis[:, 1]  # x = est, y = nord (nord en haut)
+
+    def _obj_xy(name: str) -> tuple[float, float] | None:
+        o = next((o for o in track.objects if o.name == name), None)
+        return (o.pos[0], o.pos[1]) if o is not None else None
+
+    start = _obj_xy("AC_START_0") or _obj_xy("AC_PIT_0")
+    fin_l, fin_r = _obj_xy("AC_AB_FINISH_L"), _obj_xy("AC_AB_FINISH_R")
+    finish = (
+        ((fin_l[0] + fin_r[0]) / 2, (fin_l[1] + fin_r[1]) / 2)
+        if fin_l is not None and fin_r is not None
+        else None
+    )
+
+    # --- ui/preview.png (355×200) : tracé clair sur fond sombre ---
     fig = plt.figure(figsize=(3.55, 2.0), dpi=100)
     ax = fig.add_axes((0, 0, 1, 1))
     ax.axis("off")
-    ax.set_facecolor("#e8eef0")
-    fig.patch.set_facecolor("#e8eef0")
-    ax.fill(poly_x, poly_y, color="#555555")
-    for o in track.objects:
-        if o.name == "AC_PIT_0":
-            ax.plot(o.pos[0], -o.pos[1], "g^", markersize=7)
-        if o.name == "AC_AB_FINISH_L":
-            ax.plot(o.pos[0], -o.pos[1], "rv", markersize=7)
-    xlim, ylim = _fit_limits(poly_x, poly_y, 3.55 / 2.0)
+    fig.patch.set_facecolor("#1b2530")
+    ax.plot(ex, ny, color="#ececec", linewidth=1.8, solid_capstyle="round")
+    # tronçons non goudronnés en ocre
+    for m in track.meshes:
+        if m.name in ROAD_MESH_NAMES and m.name != "1ROAD":
+            v = m.vertices
+            k = len(v) // 2
+            ax.plot(
+                0.5 * (v[:k, 0] + v[k:, 0]),
+                0.5 * (v[:k, 1] + v[k:, 1]),
+                ".",
+                color="#de963e",
+                markersize=1.6,
+            )
+    if start is not None:
+        ax.plot(start[0], start[1], "o", color="#3cc85a", markeredgecolor="white", markersize=6)
+    if finish is not None:
+        ax.plot(finish[0], finish[1], "o", color="#e6463c", markeredgecolor="white", markersize=6)
+    xlim, ylim = _fit_limits(ex, ny, 3.55 / 2.0)
     ax.set_xlim(*xlim)
     ax.set_ylim(*ylim)
     ax.set_aspect("equal")
-    fig.savefig(d / "ui" / "preview.png", dpi=100)
+    fig.savefig(d / "ui" / "preview.png", dpi=100, facecolor=fig.get_facecolor())
     plt.close(fig)
 
-    # --- ui/outline.png (355×200, transparent) : tracé blanc ---
-    fig = plt.figure(figsize=(3.55, 2.0), dpi=100)
+    # --- ui/outline.png (365×192, transparent, taille des pistes d'origine) ---
+    fig = plt.figure(figsize=(3.65, 1.92), dpi=100)
     ax = fig.add_axes((0, 0, 1, 1))
     ax.axis("off")
-    ax.fill(poly_x, poly_y, color="white")
-    ax.set_xlim(*xlim)
-    ax.set_ylim(*ylim)
+    ax.plot(ex, ny, color="white", linewidth=1.8, solid_capstyle="round")
+    xlim_o, ylim_o = _fit_limits(ex, ny, 3.65 / 1.92)
+    ax.set_xlim(*xlim_o)
+    ax.set_ylim(*ylim_o)
     ax.set_aspect("equal")
     fig.savefig(d / "ui" / "outline.png", dpi=100, transparent=True)
     plt.close(fig)
 
-    # --- data/map.png (minimap, coords pixel selon proj) ---
+    # --- map.png à la racine (minimap, pixels selon proj) ---
     w, h = int(proj["WIDTH"]), int(proj["HEIGHT"])
-    sc, xo, zo = proj["SCALE_FACTOR"], proj["X_OFFSET"], proj["Z_OFFSET"]
-    px = (poly_x + xo) * sc
-    py = (poly_y + zo) * sc
+    pix = map_pixels(proj, axis)
     fig = plt.figure(figsize=(w / 100, h / 100), dpi=100)
     ax = fig.add_axes((0, 0, 1, 1))
     ax.axis("off")
     ax.set_xlim(0, w)
-    ax.set_ylim(0, h)
-    ax.fill(px, py, color="white")
-    ax.invert_yaxis()
-    fig.savefig(d / "data" / "map.png", dpi=100, transparent=True)
+    ax.set_ylim(h, 0)  # ligne 0 en haut : z AC croît vers le sud
+    ax.plot(pix[:, 0], pix[:, 1], color="white", linewidth=3.0, solid_capstyle="round")
+    fig.savefig(d / "map.png", dpi=100, transparent=True)
     plt.close(fig)
 
 

@@ -29,13 +29,14 @@ outputs/<rallye>/<ss>/ac/<track_id>/
 ├── <track_id>.fbx     même géométrie, si tu veux affiner les shaders dans ksEditor
 ├── models.ini         référence le .kn5
 ├── data/
-│   ├── surfaces.ini   ROAD / GRASS / KERB
-│   ├── map.ini + map.png   minimap
-│   └── ai/            (fast_lane.ai à enregistrer en jeu)
+│   ├── surfaces.ini   ROAD / GRASS / KERB / GRAVEL / SNOW / SAND
+│   └── map.ini        échelle de la minimap (mètres par pixel)
+├── map.png            minimap (à la racine, comme les pistes d'origine)
+├── ai/                (fast_lane.ai à enregistrer en jeu)
 ├── ui/
 │   ├── ui_track.json  nom, longueur, tags
 │   ├── preview.png    355×200
-│   └── outline.png    355×200
+│   └── outline.png    365×192
 └── README_IMPORT.txt  mode d'emploi
 ```
 

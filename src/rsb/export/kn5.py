@@ -58,6 +58,9 @@ _SURFACE_RGB: dict[str, tuple[int, int, int]] = {
     "1KERB": (176, 42, 42),
     "1WALL": (150, 150, 156),
     "1GRASS": (78, 112, 60),
+    "1GRAVEL": (134, 114, 88),
+    "1SNOW": (232, 236, 240),
+    "1SAND": (196, 176, 128),
 }
 _DEFAULT_RGB = (128, 128, 128)
 
@@ -88,8 +91,11 @@ def _solid_png(rgb: tuple[int, int, int], size: int = 4) -> bytes:
     """Encode un PNG RGBA uni ``size×size`` (sans dépendance externe)."""
 
     def _chunk(tag: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + tag + data + struct.pack(
-            ">I", zlib.crc32(tag + data) & 0xFFFFFFFF
+        return (
+            struct.pack(">I", len(data))
+            + tag
+            + data
+            + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
         )
 
     r, g, b = rgb
@@ -166,6 +172,13 @@ def _mesh_chunks(mesh: NamedMesh, uv_scale: float = 8.0) -> list[_Chunk]:
     # écarte les triangles référençant un sommet non fini
     finite = np.all(np.isfinite(vac), axis=1)
     faces = faces[np.all(finite[faces], axis=1)]
+    if len(faces) == 0:
+        return []
+    # écarte les triangles d'aire nulle (leur normale serait nulle)
+    area2 = np.linalg.norm(
+        np.cross(vac[faces[:, 1]] - vac[faces[:, 0]], vac[faces[:, 2]] - vac[faces[:, 0]]), axis=1
+    )
+    faces = faces[area2 > 1e-9]
     if len(faces) == 0:
         return []
 
@@ -247,9 +260,7 @@ def _material_bytes(mat: _Material) -> bytes:
 
 
 # --------------------------------------------------------------- nœuds
-def _matrix_bytes(
-    translation: tuple[float, float, float], heading_rad: float | None
-) -> bytes:
+def _matrix_bytes(translation: tuple[float, float, float], heading_rad: float | None) -> bytes:
     """Matrice 4×4 colonne-major : [right|up|forward|translation].
 
     Translation aux flottants 12–14. Avec ``heading_rad``, oriente l'axe
@@ -321,8 +332,12 @@ def write_kn5(track: AcTrack) -> bytes:
     mesh_nodes: list[bytes] = []
     for mesh in track.meshes:
         mid = mat_index[mesh.name]
-        for chunk in _mesh_chunks(mesh):
-            mesh_nodes.append(_mesh_node_bytes(mesh.name, chunk, mid))
+        chunks = _mesh_chunks(mesh)
+        for k, chunk in enumerate(chunks):
+            # un seul bloc : nom d'origine ; plusieurs : noms uniques NOM_00, NOM_01…
+            # (le préfixe « chiffre + clé de surface » reste intact pour la physique)
+            node_name = mesh.name if len(chunks) == 1 else f"{mesh.name}_{k:02d}"
+            mesh_nodes.append(_mesh_node_bytes(node_name, chunk, mid))
 
     object_nodes: list[bytes] = []
     for obj in track.objects:

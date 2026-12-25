@@ -5,6 +5,40 @@ justification. Le plus récent en haut.
 
 ---
 
+## 2026-12-25 — Dossier piste AC aligné sur les pistes d'origine
+
+**Décision.** Le dossier écrit par `write_ac_folder` / `render_ac_images` suit
+ce que font les pistes livrées avec le jeu (comparé à Mugello, Nordschleife et à
+la course de côte point-à-point Trento-Bondone) :
+
+- **Minimap** : `map.png` à la **racine** de la piste (et non dans `data/`) ;
+  dans `data/map.ini`, `SCALE_FACTOR` est en **mètres par pixel** et
+  `pixel = (coord + OFFSET) / SCALE_FACTOR` (Nordschleife : image de 1579 px,
+  `SCALE_FACTOR=3.9`). L'ancienne valeur était en pixels par mètre.
+- **Images** : tracé **au trait** le long de l'axe, **nord en haut** ;
+  `outline.png` en 365×192. L'ancien remplissage du ruban donnait un trait de
+  moins d'un pixel, une tache dès que la route était découpée, et une image
+  retournée nord-sud.
+- **`surfaces.ini`** : toutes les clés des fichiers d'origine, `WAV=` vide sur
+  le goudron, plus `GRAVEL`, `SNOW`, `SAND`.
+- **Route par surface** : `1ROAD` pour le goudron, `1GRAVEL` / `1SNOW` / `1SAND`
+  selon `surface_overrides`.
+- **Lignes** : départ à 25 m du début du ruban, arrivée à 40 m de la fin, voiture
+  6 m avant la ligne (Trento-Bondone : 3,4 m). `AC_HOTLAP_START_0` ajouté.
+- **`ai/`** à la racine (le jeu lit `<piste>/ai/fast_lane.ai`).
+- **KN5** : blocs d'un gros maillage nommés `NOM_00`, `NOM_01`… ; triangles
+  d'aire nulle écartés.
+
+**Justification.** Avant, la minimap n'était pas lue (mauvais dossier) et son
+échelle était inversée ; la voiture apparaissait au bord du ruban, sans route
+derrière ni dégagement après l'arrivée ; la terre n'avait pas de surface. Le
+sens du repère de départ (axe Z vers l'aval) et l'ordre gauche/droite des portes
+ont été vérifiés identiques à Trento-Bondone : ils n'ont pas changé.
+
+**Non vérifié.** Aucun test en jeu de ces changements au moment du commit.
+
+---
+
 ## 2026-07-13 — T0 : stack, packaging et hygiène du dépôt public
 
 **Décision.** Python 3.11+, gestion des dépendances et de l'environnement avec

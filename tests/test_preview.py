@@ -77,3 +77,48 @@ def test_cli_parser() -> None:
     assert args2.command == "preview"
     args3 = parser.parse_args(["detail", "outputs/demo"])
     assert args3.command == "detail"
+
+
+def test_images_ac_au_trait_et_minimap_a_la_racine(tmp_path: object) -> None:
+    # images de menu et minimap : bonnes tailles, map.png à la racine de la piste
+    # (là où AC la lit), et un tracé réellement dessiné (pas une image vide).
+    from pathlib import Path
+
+    import numpy as np
+    from matplotlib import image as mpimg
+    from validate.preview3d import render_ac_images
+
+    from rsb.export.ac_track import build_ac_track, write_ac_folder
+    from rsb.ir.types import Centerline
+    from rsb.providers.dem import DEMRaster
+
+    n = 300
+    t = np.linspace(0.0, 1.0, n)
+    # du sud-ouest vers le nord-est, avec des virages
+    xy = np.column_stack([2000.0 + 3000.0 * t, 1000.0 + 800.0 * t + 60.0 * np.sin(20.0 * t)])
+    dist = np.concatenate([[0.0], np.cumsum(np.hypot(*np.diff(xy, axis=0).T))])
+    heading = np.arctan2(np.gradient(xy[:, 1]), np.gradient(xy[:, 0]))
+    cl = Centerline(crs="EPSG:2056", xy=xy, distance_m=dist, heading_rad=heading)
+    dem = DEMRaster.from_plane(origin=(1900.0, 2000.0), res=10.0, shape=(140, 330))
+    cl.z = dem.sample(cl.xy)
+    track = build_ac_track(cl, dem, "img-demo", default_width=5.0)
+    root, proj = write_ac_folder(track, Path(str(tmp_path)), float(dist[-1]))
+    render_ac_images(track, root, proj)
+
+    assert not (root / "data" / "map.png").exists()
+    minimap = mpimg.imread(root / "map.png")
+    assert minimap.shape[1] == int(proj["WIDTH"]) and minimap.shape[0] == int(proj["HEIGHT"])
+    assert mpimg.imread(root / "ui" / "preview.png").shape[:2] == (200, 355)
+    outline = mpimg.imread(root / "ui" / "outline.png")
+    assert outline.shape[:2] == (192, 365)
+    # tracé au trait : une petite part de pixels opaques, pas une tache ni du vide
+    for img in (minimap, outline):
+        opaque = float((img[:, :, 3] > 0.5).mean())
+        assert 0.001 < opaque < 0.2
+    # nord en haut : le tracé monte vers le nord-est, donc les pixels de gauche
+    # (ouest, sud) sont plus bas dans l'image que ceux de droite (est, nord).
+    for img in (minimap, outline):
+        rows, cols = np.where(img[:, :, 3] > 0.5)
+        left = rows[cols < np.percentile(cols, 25)].mean()
+        right = rows[cols > np.percentile(cols, 75)].mean()
+        assert left > right

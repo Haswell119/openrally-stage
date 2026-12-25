@@ -25,6 +25,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
+from rsb.config import SurfaceKind
 from rsb.geo.drape import drape_z, smooth_along_track
 from rsb.ir.types import Centerline
 from rsb.providers.dem import DEMRaster
@@ -38,6 +39,18 @@ KERB_HEIGHT_M = 0.10
 WALL_DROP_THRESHOLD_M = 1.2  # chute du terrain au bord → barrière
 WALL_PROBE_M = 3.0  # distance au-delà du bord où l'on sonde le MNT
 KERB_MAX_RADIUS_M = 40.0  # bordures dans les virages plus serrés que ça
+START_INSET_M = 25.0  # ligne de départ en retrait du début du ruban (élan)
+FINISH_INSET_M = 40.0  # ligne d'arrivée en retrait de la fin du ruban (dégagement)
+SPAWN_BEFORE_START_M = 6.0  # la voiture apparaît juste avant la ligne de départ
+
+# surface de la config → nom d'objet physique AC (clé de surfaces.ini)
+_ROAD_MESH_NAME: dict[SurfaceKind, str] = {
+    SurfaceKind.TARMAC: "1ROAD",
+    SurfaceKind.GRAVEL: "1GRAVEL",
+    SurfaceKind.SNOW: "1SNOW",
+    SurfaceKind.SAND: "1SAND",
+}
+ROAD_MESH_NAMES = frozenset(_ROAD_MESH_NAME.values())
 
 
 @dataclass
@@ -125,6 +138,86 @@ def build_road(cl: Centerline, road_z: FloatArray, half_width: FloatArray) -> Na
     return NamedMesh("1ROAD", verts, faces)
 
 
+def build_roads(cl: Centerline, road_z: FloatArray, half_width: FloatArray) -> list[NamedMesh]:
+    """Ruban de route découpé par surface : ``1ROAD`` (goudron), ``1GRAVEL``…
+
+    Sans ``cl.surface`` (ou tout en goudron), un seul objet ``1ROAD``. Sinon un
+    objet par type de surface ; chaque tronçon partage sa station de jonction
+    avec le suivant, donc pas de trou entre deux surfaces.
+    """
+    if cl.surface is None or all(k == SurfaceKind.TARMAC for k in cl.surface):
+        return [build_road(cl, road_z, half_width)]
+    left_u = _left_units(cl.heading_rad)
+    hw = half_width.reshape(-1, 1)
+    left = np.column_stack([cl.xy + hw * left_u, road_z])
+    right = np.column_stack([cl.xy - hw * left_u, road_z])
+    parts: dict[str, list[tuple[FloatArray, IntArray]]] = {}
+    n = len(cl)
+    i = 0
+    while i < n - 1:
+        kind = cl.surface[i]
+        j = i
+        while j < n - 1 and cl.surface[j] == kind:
+            j += 1
+        # tronçon [i, j] : la station j appartient aussi au tronçon suivant
+        verts, faces = _ribbon(left[i : j + 1], right[i : j + 1])
+        parts.setdefault(_ROAD_MESH_NAME.get(kind, "1ROAD"), []).append((verts, faces))
+        i = j
+    meshes: list[NamedMesh] = []
+    for name in sorted(parts, key=lambda k: (k != "1ROAD", k)):
+        vs: list[FloatArray] = []
+        fs: list[IntArray] = []
+        offset = 0
+        for verts, faces in parts[name]:
+            vs.append(verts)
+            fs.append(faces + offset)
+            offset += len(verts)
+        meshes.append(NamedMesh(name, np.vstack(vs), np.vstack(fs)))
+    return meshes
+
+
+def road_centerline(track: AcTrack) -> FloatArray:
+    """Axe de la route (E, N locaux) reconstruit depuis les rubans, dans l'ordre de la spéciale.
+
+    Chaque ruban est ``[bord gauche…, bord droit…]`` ; l'axe est la moyenne des
+    deux bords. Quand la route est découpée par surface, les tronçons sont
+    remis bout à bout par proximité de leurs extrémités.
+    """
+    pieces: list[FloatArray] = []
+    for m in track.meshes:
+        if m.name not in ROAD_MESH_NAMES:
+            continue
+        faces = np.asarray(m.faces, dtype=np.int64)
+        v = np.asarray(m.vertices, dtype=np.float64)
+        # un ruban de k stations occupe 2k sommets consécutifs ; on retrouve les
+        # rubans d'un objet multi-tronçons par les sauts dans les indices de faces
+        starts = [0]
+        fmin = faces.min(axis=1)
+        fmax = faces.max(axis=1)
+        for q in range(1, len(faces)):
+            if fmin[q] > fmax[:q].max():
+                starts.append(int(fmin[q]))
+        starts = sorted(set(starts)) + [len(v)]
+        for a_, b_ in zip(starts[:-1], starts[1:], strict=True):
+            k = (b_ - a_) // 2
+            if k >= 2:
+                pieces.append(0.5 * (v[a_ : a_ + k, :2] + v[a_ + k : b_, :2]))
+    if not pieces:
+        return np.asarray(track.meshes[0].vertices, dtype=np.float64)[:, :2]
+    # chaînage : on part du tronçon contenant le point de départ, puis au plus proche
+    spawn = next((o for o in track.objects if o.name == "AC_START_0"), None)
+    ref = np.asarray(spawn.pos[:2]) if spawn is not None else pieces[0][0]
+    order: list[FloatArray] = []
+    rest = list(pieces)
+    first = min(range(len(rest)), key=lambda q: float(np.min(np.hypot(*(rest[q] - ref).T))))
+    order.append(rest.pop(first))
+    while rest:
+        tail = order[-1][-1]
+        nxt = min(range(len(rest)), key=lambda q: float(np.hypot(*(rest[q][0] - tail))))
+        order.append(rest.pop(nxt))
+    return np.vstack(order)
+
+
 def build_kerbs(cl: Centerline, road_z: FloatArray, half_width: FloatArray) -> NamedMesh | None:
     """Bordures/trottoirs surélevés le long des virages (rayon < seuil)."""
     radius = _radius_m(cl.heading_rad, cl.distance_m)
@@ -204,10 +297,33 @@ def build_walls(
     return NamedMesh("1WALL", np.vstack(all_v), np.vstack(all_f))
 
 
+def _station_at(distance_m: FloatArray, target_m: float) -> int:
+    """Indice de la station la plus proche de l'abscisse ``target_m``."""
+    return int(np.argmin(np.abs(distance_m - target_m)))
+
+
+def gate_stations(cl: Centerline) -> tuple[int, int, int]:
+    """Stations (point de départ voiture, ligne de départ, ligne d'arrivée).
+
+    Les lignes sont en retrait des extrémités du ruban : la voiture a de la
+    route derrière elle au départ et de quoi freiner après l'arrivée. Sur un
+    tracé très court, les retraits sont réduits au cinquième de la longueur.
+    """
+    dist = cl.distance_m - cl.distance_m[0]
+    total = float(dist[-1])
+    start_m = min(START_INSET_M, total / 5.0)
+    finish_m = total - min(FINISH_INSET_M, total / 5.0)
+    i_start = _station_at(dist, start_m)
+    i_finish = max(i_start + 1, _station_at(dist, finish_m))
+    i_spawn = _station_at(dist, max(0.0, start_m - SPAWN_BEFORE_START_M))
+    return i_spawn, i_start, min(i_finish, len(cl) - 1)
+
+
 def ac_objects(cl: Centerline, road_z: FloatArray, half_width: FloatArray) -> list[AcObject]:
     """Objets logiques AC : portes départ/arrivée (point-à-point), pit, chrono."""
     left_u = _left_units(cl.heading_rad)
-    mid = len(cl) // 2
+    i_spawn, i_start, i_finish = gate_stations(cl)
+    mid = (i_start + i_finish) // 2
 
     def gate(i: int, prefix: str) -> list[AcObject]:
         hw = float(half_width[i]) + 1.0
@@ -219,14 +335,19 @@ def ac_objects(cl: Centerline, road_z: FloatArray, half_width: FloatArray) -> li
             AcObject(f"{prefix}_R", (cx - hw * lx, cy - hw * ly, z)),
         ]
 
-    objs = gate(0, "AC_AB_START")
-    objs += gate(len(cl) - 1, "AC_AB_FINISH")
+    objs = gate(i_start, "AC_AB_START")
+    objs += gate(i_finish, "AC_AB_FINISH")
     objs += gate(mid, "AC_TIME_0")
-    # spawn : légèrement au-dessus de la route, orienté vers l'aval de la spéciale.
-    start_heading = float(cl.heading_rad[0])
-    spawn = (float(cl.xy[0, 0]), float(cl.xy[0, 1]), float(road_z[0]) + 0.20)
-    objs.append(AcObject("AC_START_0", spawn, heading_rad=start_heading))
-    objs.append(AcObject("AC_PIT_0", spawn, heading_rad=start_heading))
+    # spawn : sur la route, quelques mètres avant la ligne, légèrement au-dessus,
+    # orienté vers l'aval de la spéciale.
+    start_heading = float(cl.heading_rad[i_spawn])
+    spawn = (
+        float(cl.xy[i_spawn, 0]),
+        float(cl.xy[i_spawn, 1]),
+        float(road_z[i_spawn]) + 0.20,
+    )
+    for name in ("AC_START_0", "AC_PIT_0", "AC_HOTLAP_START_0"):
+        objs.append(AcObject(name, spawn, heading_rad=start_heading))
     return objs
 
 
@@ -250,7 +371,7 @@ def build_ac_track(
     z0 = float(np.nanmin(road_z))
     origin = (e0, n0, z0)
 
-    meshes: list[NamedMesh] = [build_road(cl, road_z, half_width)]
+    meshes: list[NamedMesh] = build_roads(cl, road_z, half_width)
     kerbs = build_kerbs(cl, road_z, half_width)
     if kerbs is not None:
         meshes.append(kerbs)
@@ -266,8 +387,7 @@ def build_ac_track(
     # localise tout (origine soustraite)
     local_meshes = [NamedMesh(m.name, m.vertices - np.array([e0, n0, z0]), m.faces) for m in meshes]
     local_objs = [
-        AcObject(o.name, (o.pos[0] - e0, o.pos[1] - n0, o.pos[2] - z0), o.heading_rad)
-        for o in objs
+        AcObject(o.name, (o.pos[0] - e0, o.pos[1] - n0, o.pos[2] - z0), o.heading_rad) for o in objs
     ]
     return AcTrack(name=name, origin=origin, meshes=local_meshes, objects=local_objs)
 
@@ -458,41 +578,109 @@ Definitions:  {{
     return header + "\n" + objects_section + "\n" + connections_section
 
 
-_SURFACE_INI = """; surfaces.ini — types de surface Assetto Corsa (généré)
-[SURFACE_0]
-KEY=ROAD
-FRICTION=1.0
-WAV=asphalt.wav
-DIRT_ADDITIVE=0
-IS_VALID_TRACK=1
-DAMPING=0
-SIN_HEIGHT=0
-SIN_LENGTH=0
-VIBRATION_GAIN=0
-VIBRATION_LENGTH=0
-
-[SURFACE_1]
-KEY=GRASS
-FRICTION=0.6
-WAV=grass.wav
-DIRT_ADDITIVE=0.4
-IS_VALID_TRACK=0
-DAMPING=0.1
-
-[SURFACE_2]
-KEY=KERB
-FRICTION=0.92
-WAV=kerb.wav
-DIRT_ADDITIVE=0
-IS_VALID_TRACK=1
-VIBRATION_GAIN=1.0
-VIBRATION_LENGTH=1.5
-"""
+def _surface_block(
+    index: int,
+    key: str,
+    friction: float,
+    *,
+    wav: str = "",
+    wav_pitch: float = 0.0,
+    dirt: float = 0.0,
+    valid: bool = True,
+    damping: float = 0.0,
+    sin_height: float = 0.0,
+    sin_length: float = 0.0,
+    vibration_gain: float = 0.0,
+    vibration_length: float = 0.0,
+) -> str:
+    """Un bloc ``[SURFACE_n]`` avec **toutes** les clés des pistes d'origine."""
+    return (
+        f"[SURFACE_{index}]\n"
+        f"KEY={key}\n"
+        f"FRICTION={friction:g}\n"
+        f"DAMPING={damping:g}\n"
+        f"WAV={wav}\n"
+        f"WAV_PITCH={wav_pitch:g}\n"
+        "FF_EFFECT=NULL\n"
+        f"DIRT_ADDITIVE={dirt:g}\n"
+        "BLACK_FLAG_TIME=0\n"
+        f"IS_VALID_TRACK={int(valid)}\n"
+        f"SIN_HEIGHT={sin_height:g}\n"
+        f"SIN_LENGTH={sin_length:g}\n"
+        "IS_PITLANE=0\n"
+        f"VIBRATION_GAIN={vibration_gain:g}\n"
+        f"VIBRATION_LENGTH={vibration_length:g}\n"
+    )
 
 
 def surfaces_ini() -> str:
-    """surfaces.ini AC de base (ROAD / GRASS / KERB)."""
-    return _SURFACE_INI
+    """surfaces.ini AC : goudron, herbe, bordure, terre, neige, sable.
+
+    Même jeu de clés que les pistes livrées avec le jeu. ``WAV`` est vide sur le
+    goudron (comme dans le jeu) ; la terre et le sable reprennent ``sand.wav``.
+    """
+    blocks = [
+        _surface_block(0, "ROAD", 1.0),
+        _surface_block(
+            1,
+            "GRASS",
+            0.6,
+            wav="grass.wav",
+            dirt=1,
+            valid=False,
+            damping=0.1,
+            sin_height=0.03,
+            sin_length=0.5,
+            vibration_gain=0.2,
+            vibration_length=0.6,
+        ),
+        _surface_block(
+            2,
+            "KERB",
+            0.92,
+            wav="kerb.wav",
+            wav_pitch=1.3,
+            vibration_gain=1.0,
+            vibration_length=1.5,
+        ),
+        _surface_block(
+            3,
+            "GRAVEL",
+            0.78,
+            wav="sand.wav",
+            dirt=0.6,
+            damping=0.05,
+            sin_height=0.012,
+            sin_length=1.6,
+            vibration_gain=0.6,
+            vibration_length=0.8,
+        ),
+        _surface_block(
+            4,
+            "SNOW",
+            0.45,
+            wav="sand.wav",
+            dirt=0.2,
+            damping=0.08,
+            sin_height=0.01,
+            sin_length=2.0,
+            vibration_gain=0.3,
+            vibration_length=1.0,
+        ),
+        _surface_block(
+            5,
+            "SAND",
+            0.7,
+            wav="sand.wav",
+            dirt=1,
+            damping=0.12,
+            sin_height=0.02,
+            sin_length=1.2,
+            vibration_gain=0.5,
+            vibration_length=0.8,
+        ),
+    ]
+    return "; surfaces.ini : surfaces physiques Assetto Corsa (généré)\n" + "\n".join(blocks)
 
 
 def ui_track_json(track: AcTrack, length_m: float) -> dict[str, Any]:
@@ -510,23 +698,37 @@ def ui_track_json(track: AcTrack, length_m: float) -> dict[str, Any]:
     }
 
 
-def map_projection(track: AcTrack, size: int = 1024, margin: int = 40) -> dict[str, float]:
-    """Projection minimap AC (map.ini) : coords monde AC (x=E, z=-N) → pixels."""
-    road = next((m for m in track.meshes if m.name == "1ROAD"), track.meshes[0])
-    v = road.vertices
-    xs = v[:, 0]
-    zs = -v[:, 1]
+def map_projection(track: AcTrack, max_size: int = 1600, margin: int = 20) -> dict[str, float]:
+    """Projection minimap AC (map.ini) : coords monde AC (x=E, z=-N) → pixels.
+
+    Convention du jeu (vérifiée sur les pistes d'origine, p. ex. Nordschleife :
+    image de 1579 px, ``SCALE_FACTOR=3.9``) : ``SCALE_FACTOR`` est en **mètres
+    par pixel** et ``pixel = (coord + OFFSET) / SCALE_FACTOR``, les ``OFFSET``
+    étant en mètres. L'image garde les proportions du tracé.
+    """
+    axis = road_centerline(track)
+    xs = axis[:, 0]
+    zs = -axis[:, 1]
     xmin, xmax = float(xs.min()), float(xs.max())
     zmin, zmax = float(zs.min()), float(zs.max())
     span = max(xmax - xmin, zmax - zmin, 1.0)
-    scale = (size - 2 * margin) / span  # pixels par mètre
+    scale = max(1.0, span / (max_size - 2 * margin))  # mètres par pixel
     return {
-        "WIDTH": float(size),
-        "HEIGHT": float(size),
-        "X_OFFSET": -xmin + margin / scale,
-        "Z_OFFSET": -zmin + margin / scale,
+        "WIDTH": float(np.ceil((xmax - xmin) / scale) + 2 * margin),
+        "HEIGHT": float(np.ceil((zmax - zmin) / scale) + 2 * margin),
+        "MARGIN": float(margin),
+        "MAX_SIZE": float(max_size),
+        "X_OFFSET": -xmin + margin * scale,
+        "Z_OFFSET": -zmin + margin * scale,
         "SCALE_FACTOR": scale,
     }
+
+
+def map_pixels(proj: dict[str, float], axis: FloatArray) -> FloatArray:
+    """Pixels (colonne, ligne) de la minimap pour des points d'axe (E, N locaux)."""
+    px = (axis[:, 0] + proj["X_OFFSET"]) / proj["SCALE_FACTOR"]
+    py = (-axis[:, 1] + proj["Z_OFFSET"]) / proj["SCALE_FACTOR"]
+    return np.column_stack([px, py])
 
 
 def map_ini(proj: dict[str, float]) -> str:
@@ -534,10 +736,12 @@ def map_ini(proj: dict[str, float]) -> str:
         "[PARAMETERS]\n"
         f"WIDTH={int(proj['WIDTH'])}\n"
         f"HEIGHT={int(proj['HEIGHT'])}\n"
+        f"MARGIN={int(proj['MARGIN'])}\n"
+        f"SCALE_FACTOR={proj['SCALE_FACTOR']:.6f}\n"
+        f"MAX_SIZE={int(proj['MAX_SIZE'])}\n"
         f"X_OFFSET={proj['X_OFFSET']:.4f}\n"
         f"Z_OFFSET={proj['Z_OFFSET']:.4f}\n"
-        f"SCALE_FACTOR={proj['SCALE_FACTOR']:.6f}\n"
-        "DRAWING_SIZE=6\n"
+        "DRAWING_SIZE=10\n"
     )
 
 
@@ -561,7 +765,7 @@ propres shaders (facultatif). L'orientation du spawn suit le sens de la
 spéciale ; si la voiture apparaît dos à la route, tournez simplement.
 
 Pour un chrono de spéciale + pacenotes (voir STAGE_GUIDE.md) :
-  - AI line : app AI en jeu -> conduire -> fast_lane.ai (dans data/ai/).
+  - AI line : app AI en jeu -> conduire -> fast_lane.ai (dans ai/).
   - Pacenotes : CSP Copilot (auto depuis l'AI line).
 
 Attribution obligatoire : (c) OpenStreetMap contributors (ODbL) ;
@@ -575,14 +779,15 @@ def write_ac_folder(
     """Écrit un dossier piste **prêt à copier dans `content/tracks/`**.
 
     Structure AC : ``<track_id>/{track.fbx, track.obj, models.ini, README, data/
-    (surfaces.ini, map.ini, ai/), ui/(ui_track.json)}``. Les images
-    (ui/preview.png, ui/outline.png, data/map.png) sont rendues séparément.
+    (surfaces.ini, map.ini), ai/, ui/(ui_track.json)}``. Les images
+    (ui/preview.png, ui/outline.png, map.png à la racine) sont rendues séparément.
     Retourne ``(dossier_piste, projection_minimap)``.
     """
     import json
 
     root = Path(ac_root) / track.name
-    (root / "data" / "ai").mkdir(parents=True, exist_ok=True)
+    (root / "data").mkdir(parents=True, exist_ok=True)
+    (root / "ai").mkdir(parents=True, exist_ok=True)  # AC lit <piste>/ai/fast_lane.ai
     (root / "ui").mkdir(parents=True, exist_ok=True)
 
     from rsb.export.kn5 import write_kn5
@@ -596,7 +801,7 @@ def write_ac_folder(
     (root / "data" / "surfaces.ini").write_text(surfaces_ini(), encoding="utf-8")
     proj = map_projection(track)
     (root / "data" / "map.ini").write_text(map_ini(proj), encoding="utf-8")
-    (root / "data" / "ai" / "LISEZ-MOI.txt").write_text(
+    (root / "ai" / "LISEZ-MOI.txt").write_text(
         "fast_lane.ai à générer EN JEU (app AI, voir STAGE_GUIDE.md §5).\n", encoding="utf-8"
     )
 
